@@ -558,6 +558,49 @@ export default function App() {
     return () => timers.forEach((id) => clearTimeout(id));
   }, [pendingJump, activeId]);
 
+  /* Zoom: page width by default, or a fixed scale. The choice is remembered between runs -
+     a small laptop wants to be set once, not every morning. */
+  const [zoomChoice, setZoomChoice] = useState(() => {
+    try {
+      const raw = localStorage.getItem('warqly.zoom');
+      if (raw) {
+        const saved = JSON.parse(raw);
+        if (saved && saved.mode === 'fit') return { mode: 'fit' };
+        if (saved && saved.mode === 'fixed' && typeof saved.level === 'number' && saved.level > 0) {
+          return { mode: 'fixed', level: saved.level };
+        }
+      }
+    } catch (err) {
+      /* a stored value this build cannot read is ignored, not fatal */
+    }
+    return { mode: 'fit' };
+  });
+  const zoomRef = useRef(zoomChoice);
+  zoomRef.current = zoomChoice;
+
+  const applyZoom = useCallback((editor, choice) => {
+    if (!editor) return;
+    try {
+      if (choice.mode === 'fit') editor.setZoomMode({ type: 'fit', fit: 'pageWidth' });
+      else editor.setZoom(choice.level);
+    } catch (err) {
+      /* an editor that is not ready keeps its own scale */
+    }
+  }, []);
+
+  const chooseZoom = useCallback(
+    (choice) => {
+      setZoomChoice(choice);
+      try {
+        localStorage.setItem('warqly.zoom', JSON.stringify(choice));
+      } catch (err) {
+        /* storage turned off: it still zooms, it just forgets */
+      }
+      editorsRef.current.forEach((editor) => applyZoom(editor, choice));
+    },
+    [applyZoom]
+  );
+
   /* Test hook: one query across every open document, then jump to a hit in the other one. */
   useEffect(() => {
     if (!location.search.includes('autotest=findall')) return undefined;
@@ -640,6 +683,99 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [getEditor]);
 
+  /* Test hooks: set a zoom, then prove a fresh run comes back at it. */
+  const zoomProbe = () => {
+    const editor = getEditor();
+    const pane = document.querySelector('.qalam-tab-pane:not([hidden])');
+    const page = pane ? pane.querySelector('.docx-page') : null;
+    const scroller = pane
+      ? Array.from(pane.querySelectorAll('*')).find((el) => el.scrollHeight > el.clientHeight + 40)
+      : null;
+    let mode = null;
+    let zoom = null;
+    try {
+      const raw = editor.getZoomMode ? editor.getZoomMode() : null;
+      mode = raw ? raw.type === 'fit' ? `fit:${raw.fit}` : raw.type : null;
+      zoom = editor.zoom ?? null;
+    } catch (err) {
+      mode = `error: ${String(err)}`;
+    }
+    return {
+      mode,
+      zoom,
+      pageWidth: page ? Math.round(page.getBoundingClientRect().width) : null,
+      paneWidth: scroller ? scroller.clientWidth : null,
+      stored: (() => {
+        try {
+          return localStorage.getItem('warqly.zoom');
+        } catch (err) {
+          return null;
+        }
+      })(),
+    };
+  };
+
+  useEffect(() => {
+    if (!location.search.includes('autotest=zoomsave')) return undefined;
+    const timer = setTimeout(() => {
+      try {
+        const initial = zoomProbe();
+        const select = document.querySelector('.qalam-zoom select');
+        const setValue = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set;
+        setValue.call(select, '1.5');
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+        setTimeout(() => {
+          document.body.dataset.zoomtest = JSON.stringify({ initial, after: zoomProbe() });
+        }, 500);
+      } catch (err) {
+        document.body.dataset.zoomtest = `error: ${String(err)}`;
+      }
+    }, 2200);
+    return () => clearTimeout(timer);
+  }, [getEditor]);
+
+  useEffect(() => {
+    if (!location.search.includes('autotest=zoomrestore')) return undefined;
+    const timer = setTimeout(() => {
+      try {
+        document.body.dataset.zoomrestore = JSON.stringify(zoomProbe());
+      } catch (err) {
+        document.body.dataset.zoomrestore = `error: ${String(err)}`;
+      }
+    }, 2200);
+    return () => clearTimeout(timer);
+  }, [getEditor]);
+
+  /* Test hook: Contents on a document with no headings says so and leaves the document alone.
+     It reads the dirty flag on either side of the click and never saves, because a save of its
+     own would move the flag and hide the answer. */
+  useEffect(() => {
+    if (!location.search.includes('autotest=tocempty')) return undefined;
+    const timer = setTimeout(async () => {
+      try {
+        const api = window.__qalamTest;
+        const editor = getEditor();
+        const dirtyBefore = api.state().tabs.map((tab) => tab.dirty);
+        const button = Array.from(document.querySelectorAll('button')).find(
+          (item) => (item.textContent || '').trim() === t('app.toc')
+        );
+        if (!button) throw new Error('no contents button');
+        if (!location.search.includes('noop=1')) button.click();
+        await new Promise((r) => setTimeout(r, 600));
+        const notice = document.querySelector('.qalam-notice');
+        document.body.dataset.tocempty = JSON.stringify({
+          notice: notice ? notice.textContent.trim() : null,
+          dirtyBefore,
+          dirtyAfter: api.state().tabs.map((tab) => tab.dirty),
+          outline: editor && editor.getOutline ? editor.getOutline().length : null,
+        });
+      } catch (err) {
+        document.body.dataset.tocempty = `error: ${String(err)}`;
+      }
+    }, 2200);
+    return () => clearTimeout(timer);
+  }, [getEditor, t]);
+
   const refreshStats = useCallback(() => {
     setStats(countStats(getEditor()));
   }, [getEditor]);
@@ -667,6 +803,18 @@ export default function App() {
   const insertTableOfContents = useCallback(() => {
     const editor = getEditor();
     if (!editor || !editor.exec) return;
+    /* A document with no headings gets no contents: Word would insert an empty field, but an
+       empty field is a change the reader has to notice and then undo, and it says nothing. */
+    let headings = null;
+    try {
+      headings = typeof editor.getOutline === 'function' ? editor.getOutline() : null;
+    } catch (err) {
+      headings = null;
+    }
+    if (Array.isArray(headings) && headings.length === 0) {
+      setNotice({ text: t('toc.none') });
+      return;
+    }
     let result;
     try {
       result = editor.exec({ type: 'insertToc' });
@@ -2425,6 +2573,7 @@ export default function App() {
               rulers
               onReady={(editor) => {
                 editorsRef.current.set(tab.id, editor);
+                applyZoom(editor, zoomRef.current);
                 document.body.dataset.readyMs = String(Math.round(performance.now()));
                 // The editor reports a change while it mounts. Until an edit really changes
                 // the document, a change is checked against what was loaded, not trusted.
@@ -2626,6 +2775,24 @@ export default function App() {
       )}
 
       <div className="qalam-status" dir="rtl">
+        <label className="qalam-zoom" title={t('action.zoomTitle')}>
+          <span>{t('app.zoom')}</span>
+          <select
+            value={zoomChoice.mode === 'fit' ? 'fit' : String(zoomChoice.level)}
+            onChange={(e) => {
+              const value = e.target.value;
+              if (value === 'fit') chooseZoom({ mode: 'fit' });
+              else chooseZoom({ mode: 'fixed', level: Number(value) });
+            }}
+          >
+            <option value="fit">{t('zoom.fit')}</option>
+            {[0.5, 0.75, 1, 1.25, 1.5, 2].map((level) => (
+              <option key={level} value={String(level)}>
+                {Math.round(level * 100)}%
+              </option>
+            ))}
+          </select>
+        </label>
         <span className="qalam-status-file">
           {activeTab?.dirty ? '● ' : ''}
           {activeTab?.name}
