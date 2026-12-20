@@ -1039,7 +1039,8 @@ export default function App() {
         await new Promise((r) => setTimeout(r, 5000));
         const box = scroller();
         const api = window.__qalamTest;
-        const name = api ? (api.state().tabs[0] || {}).name : null;
+        const first = api ? api.state().tabs[0] || {} : {};
+        const name = first.path || first.name || null;
         let stored = null;
         try {
           stored = localStorage.getItem(`warqly.reading.pos.${name}`);
@@ -1136,6 +1137,15 @@ export default function App() {
           stored: (() => {
             try {
               return localStorage.getItem('warqly.reading');
+            } catch (err) {
+              return null;
+            }
+          })(),
+          storedPlace: (() => {
+            try {
+              const tab = window.__qalamTest ? window.__qalamTest.state().tabs[0] : null;
+              const key = tab ? tab.path || tab.name : null;
+              return key ? localStorage.getItem(`warqly.reading.pos.${key}`) : null;
             } catch (err) {
               return null;
             }
@@ -1239,14 +1249,27 @@ export default function App() {
       }) || null
     );
   };
-  const restorePendingRef = useRef(false);
+  /* Keys whose stored place has not been put back yet. A document that arrives from the shell
+     gets its tab created with the page at the top, and anything that saves in that window would
+     write 0 over the real place - which is exactly how 0.8.3 lost it. */
+  const restorePendingKeys = useRef(new Set());
   const rememberReadingPlace = useCallback(() => {
-    if (restorePendingRef.current) return;
     const scroller = pageScroller();
     const tab = tabsRef.current.find((item) => item.id === activeIdRef.current);
     if (!scroller || !tab) return;
+    const key = readingKey(tab);
+    if (restorePendingKeys.current.has(key)) return;
+    const value = Math.round(scroller.scrollTop);
+    let stored = null;
     try {
-      localStorage.setItem(readingKey(tab), String(Math.round(scroller.scrollTop)));
+      stored = localStorage.getItem(key);
+    } catch (err) {
+      return;
+    }
+    /* A stored 0 is "no place", not a place to write over: only a real scroll sets one. */
+    if (value === 0 && !(Number(stored) > 0)) return;
+    try {
+      localStorage.setItem(key, String(value));
     } catch (err) {
       /* storage off: reading still works, it just forgets */
     }
@@ -1264,8 +1287,12 @@ export default function App() {
     } catch (err) {
       saved = 0;
     }
-    if (!(saved > 0)) return;
-    restorePendingRef.current = true;
+    const key = readingKey(tab);
+    if (!(saved > 0)) {
+      restorePendingKeys.current.delete(key);
+      return;
+    }
+    restorePendingKeys.current.add(key);
     let tries = 0;
     let lastHeight = -1;
     let stable = 0;
@@ -1274,7 +1301,7 @@ export default function App() {
       const scroller = pageScroller();
       if (!scroller) {
         if (tries < 40) setTimeout(step, 150);
-        else restorePendingRef.current = false;
+        else restorePendingKeys.current.delete(key);
         return;
       }
       if (scroller.scrollHeight === lastHeight) stable += 1;
@@ -1286,7 +1313,7 @@ export default function App() {
       if (reachable && stable >= 1) {
         scroller.scrollTop = saved;
         if (Math.abs(scroller.scrollTop - saved) <= 2) {
-          restorePendingRef.current = false;
+          restorePendingKeys.current.delete(key);
           return;
         }
       }
@@ -1294,7 +1321,7 @@ export default function App() {
         /* The document really is shorter than the stored place: keep the closest it can show,
            and let saving resume from there. */
         scroller.scrollTop = Math.min(saved, scroller.scrollHeight - scroller.clientHeight);
-        restorePendingRef.current = false;
+        restorePendingKeys.current.delete(key);
         return;
       }
       setTimeout(step, 120);
@@ -1329,7 +1356,8 @@ export default function App() {
     restoreReadingPlace();
     let saveTimer = null;
     const onScroll = () => {
-      if (restorePendingRef.current) return;
+      const tab = tabsRef.current.find((item) => item.id === activeIdRef.current);
+      if (!tab || restorePendingKeys.current.has(readingKey(tab))) return;
       if (saveTimer) clearTimeout(saveTimer);
       saveTimer = setTimeout(rememberReadingPlace, 400);
     };
@@ -1338,7 +1366,9 @@ export default function App() {
     return () => {
       if (saveTimer) clearTimeout(saveTimer);
       if (scroller) scroller.removeEventListener('scroll', onScroll);
-      rememberReadingPlace();
+      /* No save here: this cleanup also runs when the active document changes, and a document
+         that has just arrived is at the top of its page. Saving on the way out is what wrote a
+         clamped or zero place over a real one. */
     };
   }, [reading, activeId, rememberReadingPlace, restoreReadingPlace]);
 
@@ -1659,6 +1689,14 @@ export default function App() {
         name: doc.name || `${t('status.newDoc')}.docx`,
         dirty: false,
       };
+      /* A document arriving with a remembered place is "restoring" from this moment, before any
+         effect runs, so nothing can save the top of the page over the place it is about to go. */
+      try {
+        const key = readingKey(tab);
+        if (Number(localStorage.getItem(key) || 0) > 0) restorePendingKeys.current.add(key);
+      } catch (err) {
+        /* storage off: nothing to protect */
+      }
       setTabs((list) => {
         const onlyTab = list.length === 1 ? list[0] : null;
         const isPristineBlank = onlyTab && !onlyTab.dirty && !onlyTab.path && onlyTab.blank;

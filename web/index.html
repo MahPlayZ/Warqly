@@ -12,6 +12,54 @@
   </head>
   <body>
     <div id="boot">Warqly — جارٍ التحميل…</div>
+    <script>
+      /* Test-only stand-in for the desktop shell, so the startup handshake can be exercised in a
+         browser. Inert unless the page is loaded with shelltest=1. The shell answers the startup
+         call with the document, which is how the packaged program delivers a file: the tab is
+         created after the app is already running, not from the query string. */
+      if (location.search.indexOf('shelltest=1') !== -1) {
+        (function () {
+          var listeners = [];
+          function toBase64(bytes) {
+            var text = '';
+            for (var i = 0; i < bytes.length; i += 1) text += String.fromCharCode(bytes[i]);
+            return btoa(text);
+          }
+          function reply(data) {
+            listeners.forEach(function (fn) {
+              fn({ data: data });
+            });
+          }
+          window.chrome = {
+            webview: {
+              addEventListener: function (type, fn) {
+                if (type === 'message') listeners.push(fn);
+              },
+              postMessage: function (msg) {
+                if (!msg || msg.type !== 'startup') {
+                  if (msg && msg.id) setTimeout(function () { reply({ id: msg.id, ok: true }); }, 0);
+                  return;
+                }
+                var file = new URLSearchParams(location.search).get('shellfile') || 'fixtures/long-heading.docx';
+                fetch('./' + file)
+                  .then(function (res) { return res.arrayBuffer(); })
+                  .then(function (buffer) {
+                    setTimeout(function () {
+                      reply({
+                        id: msg.id,
+                        ok: true,
+                        path: 'C:\\docs\\' + file.split('/').pop(),
+                        name: file.split('/').pop(),
+                        dataB64: toBase64(new Uint8Array(buffer)),
+                      });
+                    }, 400);
+                  });
+              },
+            },
+          };
+        })();
+      }
+    </script>
     <div id="root"></div>
     <script type="module" src="/src/main.jsx"></script>
   </body>
