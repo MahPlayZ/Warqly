@@ -1165,32 +1165,23 @@ export default function App() {
       const paragraph = handleOf(paragraphValue);
       trace.paragraph = JSON.stringify(paragraphValue).slice(0, 200);
       if (!paragraph) throw new Error('no paragraph for the mark');
-      trace.paragraphFull = JSON.stringify(paragraphValue).slice(0, 400);
+      /* Word puts its line on a new empty paragraph below the text, so this asks the API for
+         exactly that paragraph and borders it, instead of bordering the text's own paragraph. */
+      const [madeValue] = run([
+        { op: 'insertParagraph', anchor: { paragraph }, where: 'after', text: '' },
+      ]);
+      trace.made = JSON.stringify(madeValue).slice(0, 240);
+      const ruleParagraph = handleOf(madeValue) || paragraph;
       const borders = [
         { edge: 'bottom', property: 'isVisible', value: true },
         { edge: 'bottom', property: 'lineStyle', value: 'Single' },
         { edge: 'bottom', property: 'lineWidth', value: 'Pt075' },
         { edge: 'bottom', property: 'color', value: '#000000' },
       ];
-      const candidates = [
-        { paragraph },
-        { paragraph: paragraph.handle || paragraph },
-        paragraph,
-        { paragraph: { kind: 'paragraph', ref: paragraph.ref } },
-      ];
-      let applied = null;
-      for (const candidate of candidates) {
-        try {
-          run([{ op: 'setParagraphFormat', paragraph: candidate, format: { borders } }]);
-          applied = JSON.stringify(candidate).slice(0, 120);
-          break;
-        } catch (err) {
-          trace.lastError = String(err).slice(0, 160);
-        }
-      }
-      trace.applied = applied;
-      if (!applied) throw new Error('no paragraph handle shape was accepted');
-      run([{ op: 'replaceSpan', span, text: '' }]);
+      run([
+        { op: 'setParagraphFormat', paragraph: { paragraph: ruleParagraph }, format: { borders } },
+        { op: 'replaceSpan', span, text: '' },
+      ]);
       return { ok: true, changed: true };
     } catch (err) {
       removeMark();
