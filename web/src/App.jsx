@@ -1020,6 +1020,56 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [getEditor]);
 
+  /* Test hook: a cold start that lands in reading mode from what was stored last time. */
+  useEffect(() => {
+    if (!location.search.includes('autotest=readingcold')) return undefined;
+    const timer = setTimeout(async () => {
+      try {
+        const scroller = () => {
+          const pane = document.querySelector('.qalam-tab-pane:not([hidden])');
+          if (!pane) return null;
+          return (
+            Array.from(pane.querySelectorAll('*')).find((el) => {
+              if (el.clientWidth < 100) return false;
+              const overflow = getComputedStyle(el).overflowX;
+              return overflow === 'auto' || overflow === 'scroll';
+            }) || null
+          );
+        };
+        await new Promise((r) => setTimeout(r, 5000));
+        const box = scroller();
+        const api = window.__qalamTest;
+        const name = api ? (api.state().tabs[0] || {}).name : null;
+        let stored = null;
+        try {
+          stored = localStorage.getItem(`warqly.reading.pos.${name}`);
+        } catch (err) {
+          stored = null;
+        }
+        document.body.dataset.readingcold = JSON.stringify({
+          reading: (() => {
+            try {
+              return localStorage.getItem('warqly.reading');
+            } catch (err) {
+              return null;
+            }
+          })(),
+          name,
+          stored,
+          scrollTop: box ? Math.round(box.scrollTop) : null,
+          maxScroll: box ? box.scrollHeight - box.clientHeight : null,
+          toolsHidden: (() => {
+            const el = document.querySelector('.qalam-actions');
+            return el ? getComputedStyle(el).display : 'missing';
+          })(),
+        });
+      } catch (err) {
+        document.body.dataset.readingcold = `error: ${String(err)}`;
+      }
+    }, 1200);
+    return () => clearTimeout(timer);
+  }, [getEditor]);
+
   /* Test hook: reading mode hides the tools, and the place the reader stopped comes back. */
   useEffect(() => {
     if (!location.search.includes('autotest=reading')) return undefined;
@@ -1189,7 +1239,9 @@ export default function App() {
       }) || null
     );
   };
+  const restorePendingRef = useRef(false);
   const rememberReadingPlace = useCallback(() => {
+    if (restorePendingRef.current) return;
     const scroller = pageScroller();
     const tab = tabsRef.current.find((item) => item.id === activeIdRef.current);
     if (!scroller || !tab) return;
@@ -1199,17 +1251,55 @@ export default function App() {
       /* storage off: reading still works, it just forgets */
     }
   }, []);
+  /* The page is laid out page by page after the tools leave, so the scroll height grows for a
+     while. Restoring before it stops clamps to the small maximum that exists at that moment, and
+     a save afterwards would write that clamp over the real place. So: wait until the height has
+     stopped changing and the stored place is reachable, and hold saving off until then. */
   const restoreReadingPlace = useCallback(() => {
-    const scroller = pageScroller();
     const tab = tabsRef.current.find((item) => item.id === activeIdRef.current);
-    if (!scroller || !tab) return;
+    if (!tab) return;
     let saved = 0;
     try {
       saved = Number(localStorage.getItem(readingKey(tab)) || 0);
     } catch (err) {
       saved = 0;
     }
-    if (saved > 0 && Math.abs(scroller.scrollTop - saved) > 4) scroller.scrollTop = saved;
+    if (!(saved > 0)) return;
+    restorePendingRef.current = true;
+    let tries = 0;
+    let lastHeight = -1;
+    let stable = 0;
+    const step = () => {
+      tries += 1;
+      const scroller = pageScroller();
+      if (!scroller) {
+        if (tries < 40) setTimeout(step, 150);
+        else restorePendingRef.current = false;
+        return;
+      }
+      if (scroller.scrollHeight === lastHeight) stable += 1;
+      else {
+        stable = 0;
+        lastHeight = scroller.scrollHeight;
+      }
+      const reachable = scroller.scrollHeight - scroller.clientHeight >= saved;
+      if (reachable && stable >= 1) {
+        scroller.scrollTop = saved;
+        if (Math.abs(scroller.scrollTop - saved) <= 2) {
+          restorePendingRef.current = false;
+          return;
+        }
+      }
+      if (tries >= 40) {
+        /* The document really is shorter than the stored place: keep the closest it can show,
+           and let saving resume from there. */
+        scroller.scrollTop = Math.min(saved, scroller.scrollHeight - scroller.clientHeight);
+        restorePendingRef.current = false;
+        return;
+      }
+      setTimeout(step, 120);
+    };
+    step();
   }, []);
   const toggleReading = useCallback(
     (next) => {
@@ -1234,20 +1324,18 @@ export default function App() {
     [reading, rememberReadingPlace]
   );
 
-  /* While reading: follow the scroll and keep the place, and put it back once the tools are
-     gone and the page has been laid out again. */
   useEffect(() => {
     if (!reading) return undefined;
-    const timers = [setTimeout(restoreReadingPlace, 250), setTimeout(restoreReadingPlace, 700)];
+    restoreReadingPlace();
     let saveTimer = null;
     const onScroll = () => {
+      if (restorePendingRef.current) return;
       if (saveTimer) clearTimeout(saveTimer);
       saveTimer = setTimeout(rememberReadingPlace, 400);
     };
     const scroller = pageScroller();
     if (scroller) scroller.addEventListener('scroll', onScroll, { passive: true });
     return () => {
-      timers.forEach((id) => clearTimeout(id));
       if (saveTimer) clearTimeout(saveTimer);
       if (scroller) scroller.removeEventListener('scroll', onScroll);
       rememberReadingPlace();
