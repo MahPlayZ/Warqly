@@ -36,6 +36,38 @@ descend into tables (rows, cells, nested tables, document order) and read a para
 `test/fixtures/seven-headings.docx` the pane must list seven headings and the inserted contents
 must have seven rows, including "Gamma in table" and "Epsilon outline only".
 
+## 3. The horizontal rule (not a patch: a runtime path through the automation API)
+
+**What it fixes:** the engine has no command that writes a paragraph border, so Insert > Horizontal
+rule had nothing to call. The border is written at runtime instead, through the engine's own
+automation host, which is public but undocumented in this respect.
+
+**How it works** (`insertRuleWith` in `web/src/App.jsx`): the automation host names objects with
+handles it mints, and nothing published goes from the caret to a paragraph handle. So the caret is
+marked with an invisible character, and the paragraph is found from the mark:
+
+1. `insertText` the mark (U+200B) at the caret.
+2. `getDocument` -> `getBody(document)` -> a body handle.
+3. `search({ scope: { body }, text: mark })` -> `{ kind: 'spans', spans: [...] }`.
+4. `getSpanParagraphs(span)` -> `{ kind: 'handles', handles: [{ kind: 'paragraph', ref }] }`.
+5. `setParagraphFormat({ paragraph: { paragraph: handle } }, { borders: [...] })` writes
+   `w:pBdr/w:bottom`, then `replaceSpan(span, '')` removes the mark.
+
+Four batches, because a handle answered by a query in one batch cannot be used by a command in the
+same batch. Every step is checked; if any fails the mark is removed and the document is left as it
+was. The host is created per use and disposed straight after.
+
+**Gotchas, learned the hard way:** `getBody` needs the *document* handle as an argument; results
+wrap arrays under `handles` and `spans` (not `handle`); a paragraph reference is
+`{ paragraph: { kind: 'paragraph', ref } }`, one level deeper than the handle itself. Wrong shapes
+come back as `invalid-handle`, which does not say which of the four was wrong.
+
+**Where it differs from Word:** Word puts the line on a new empty paragraph below the text; this
+path puts it on the paragraph the caret is in. Making it create its own paragraph is the next step.
+
+**How to check it still works:** `bash test/check_insert.sh`. The saved file must carry
+`<w:bottom w:val="single" w:sz="6" w:color="000000"/>` and no U+200B anywhere.
+
 ## After an engine upgrade
 
 1. `npm ci` in `web/` — the install runs the patch and will fail loudly if a target moved.
