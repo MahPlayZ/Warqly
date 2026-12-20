@@ -13,6 +13,7 @@ import { preflight } from './preflight.js';
 import { writeShadow, readShadows, clearShadow } from './recovery.js';
 import { convertDocx } from './exportText.js';
 import { readOutline, withBlockIds } from './outline.js';
+import { createBrowserAutomationHost } from '@docx-editor.dev/core/editor';
 import { PageSetup } from './pageSetup.jsx';
 import './app.css';
 
@@ -925,6 +926,41 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [getEditor]);
 
+  /* Test hook: ask the automation API a few questions and report what it says. */
+  useEffect(() => {
+    if (!location.search.includes('autotest=autoprobe')) return undefined;
+    const timer = setTimeout(() => {
+      const out = {};
+      const editor = getEditor();
+      if (!editor) {
+        document.body.dataset.autoprobe = 'no editor';
+        return;
+      }
+      let host = null;
+      try {
+        host = createBrowserAutomationHost(editor);
+        out.capabilities = JSON.stringify(host.capabilities || null).slice(0, 200);
+        const tryBatch = (name, operations) => {
+          try {
+            const answer = host.execute({ operations });
+            out[name] = JSON.stringify(answer).slice(0, 400);
+          } catch (err) {
+            out[name] = `throw: ${String(err)}`;
+          }
+        };
+        tryBatch('getBody', [{ op: 'getBody' }]);
+        tryBatch('getDocument', [{ op: 'getDocument' }]);
+        tryBatch('getParagraphsNoBody', [{ op: 'getParagraphs' }]);
+      } catch (err) {
+        out.host = String(err);
+      } finally {
+        if (host) host.dispose();
+      }
+      document.body.dataset.autoprobe = JSON.stringify(out);
+    }, 2600);
+    return () => clearTimeout(timer);
+  }, [getEditor]);
+
   /* Test hook: leave the insert menu open, for a picture of it. */
   useEffect(() => {
     if (!location.search.includes('autotest=menushot')) return undefined;
@@ -968,11 +1004,14 @@ export default function App() {
         };
         await click(0, 'insert-1-pagebreak.docx');
         await click(1, 'insert-2-date.docx');
+        await click(2, 'insert-3-rule.docx');
         document.body.dataset.insert = JSON.stringify({
           paragraphsBefore: pagesBefore,
           paragraphsAfter: (editor.getParagraphs ? editor.getParagraphs() : []).length,
           steps,
           notice: (document.querySelector('.qalam-notice') || {}).textContent || null,
+          ruleError: window.__ruleError || null,
+          ruleTrace: window.__ruleTrace || null,
         });
       } catch (err) {
         document.body.dataset.insert = `error: ${String(err)}`;
@@ -1053,6 +1092,114 @@ export default function App() {
      The date is written as TEXT, not as a DATE field: a field would show a different day every
      time the file is opened, which changes what the document says after it was saved. */
   const [insertOpen, setInsertOpen] = useState(false);
+
+  /* A rule in Word is an empty paragraph carrying a bottom border, and the engine has no command
+     that writes one. Its automation API does, but it names paragraphs with handles it mints, and
+     nothing published goes from the caret to a handle. So: mark the spot with an invisible
+     character, ask the automation API which paragraph holds that mark, put the border on it, and
+     take the mark away again. If any step fails the mark is removed and the document is left as
+     it was. */
+  const RULE_MARK = '\u200b';
+  const insertRuleWith = (editor) => {
+    const removeMark = () => {
+      try {
+        const found = editor.findMatches ? editor.findMatches(RULE_MARK) || [] : [];
+        if (found.length) editor.exec({ type: 'replaceMatch', match: found[0], text: '' });
+      } catch (err) {
+        /* nothing left to clean up */
+      }
+    };
+    let host = null;
+    try {
+      editor.exec({ type: 'splitParagraph' });
+      const marked = editor.exec({ type: 'insertText', text: RULE_MARK });
+      if (!marked || marked.ok === false) throw new Error('the mark was refused');
+      host = createBrowserAutomationHost(editor);
+      const run = (operations) => {
+        const answer = host.execute({ operations });
+        if (!answer || !answer.ok) {
+          const why = answer && answer.results
+            ? answer.results.map((item) => (item.error ? item.error.code || item.error.message : 'ok')).join(',')
+            : 'no answer';
+          throw new Error(`automation refused: ${why}`);
+        }
+        return answer.results.map((item) => (item.status === 'ok' ? item.value : null));
+      };
+      const firstOf = (value) => {
+        if (!value) return null;
+        if (Array.isArray(value)) return value[0] || null;
+        for (const key of ['paragraphs', 'spans', 'matches', 'items', 'results', 'value']) {
+          if (Array.isArray(value[key])) return value[key][0] || null;
+        }
+        return value;
+      };
+      const trace = (window.__ruleTrace = window.__ruleTrace || {});
+      const handleOf = (value) => {
+        if (!value) return null;
+        if (Array.isArray(value)) return handleOf(value[0]);
+        if (value.handle) return value.handle;
+        for (const key of ['handles', 'paragraphs', 'matches', 'items', 'results', 'value']) {
+          if (Array.isArray(value[key])) return handleOf(value[key][0]);
+        }
+        return value;
+      };
+      const spanOf = (value) => {
+        if (!value) return null;
+        if (Array.isArray(value)) return value[0] || null;
+        if (Array.isArray(value.spans)) return value.spans[0] || null;
+        return value;
+      };
+      const [docValue] = run([{ op: 'getDocument' }]);
+      const documentHandle = handleOf(docValue);
+      trace.document = JSON.stringify(docValue).slice(0, 200);
+      if (!documentHandle) throw new Error('no document handle');
+      const [bodyValue] = run([{ op: 'getBody', document: documentHandle }]);
+      const body = handleOf(bodyValue);
+      trace.body = JSON.stringify(bodyValue).slice(0, 200);
+      if (!body) throw new Error('no body handle');
+      const [spanValue] = run([{ op: 'search', scope: { body }, text: RULE_MARK }]);
+      const span = spanOf(spanValue);
+      trace.span = JSON.stringify(spanValue).slice(0, 200);
+      if (!span) throw new Error('the mark was not found');
+      const [paragraphValue] = run([{ op: 'getSpanParagraphs', span }]);
+      const paragraph = handleOf(paragraphValue);
+      trace.paragraph = JSON.stringify(paragraphValue).slice(0, 200);
+      if (!paragraph) throw new Error('no paragraph for the mark');
+      trace.paragraphFull = JSON.stringify(paragraphValue).slice(0, 400);
+      const borders = [
+        { edge: 'bottom', property: 'isVisible', value: true },
+        { edge: 'bottom', property: 'lineStyle', value: 'Single' },
+        { edge: 'bottom', property: 'lineWidth', value: 'Pt075' },
+        { edge: 'bottom', property: 'color', value: '#000000' },
+      ];
+      const candidates = [
+        { paragraph },
+        { paragraph: paragraph.handle || paragraph },
+        paragraph,
+        { paragraph: { kind: 'paragraph', ref: paragraph.ref } },
+      ];
+      let applied = null;
+      for (const candidate of candidates) {
+        try {
+          run([{ op: 'setParagraphFormat', paragraph: candidate, format: { borders } }]);
+          applied = JSON.stringify(candidate).slice(0, 120);
+          break;
+        } catch (err) {
+          trace.lastError = String(err).slice(0, 160);
+        }
+      }
+      trace.applied = applied;
+      if (!applied) throw new Error('no paragraph handle shape was accepted');
+      run([{ op: 'replaceSpan', span, text: '' }]);
+      return { ok: true, changed: true };
+    } catch (err) {
+      removeMark();
+      window.__ruleError = String(err);
+      return { ok: false };
+    } finally {
+      if (host) host.dispose();
+    }
+  };
   const insertAtCaret = useCallback(
     (kind) => {
       const editor = getEditor();
@@ -1061,6 +1208,8 @@ export default function App() {
       try {
         if (kind === 'pageBreak') {
           result = editor.exec({ type: 'insertBreak', kind: 'page' });
+        } else if (kind === 'rule') {
+          result = insertRuleWith(editor);
         } else if (kind === 'date') {
           const text = new Intl.DateTimeFormat(lang === 'ar' ? 'ar-EG' : 'en-GB', {
             day: 'numeric',
@@ -2897,6 +3046,9 @@ export default function App() {
                         </button>
                         <button type="button" onClick={() => insertAtCaret('date')}>
                           {t('insert.date')}
+                        </button>
+                        <button type="button" onClick={() => insertAtCaret('rule')}>
+                          {t('insert.rule')}
                         </button>
                       </span>
                     )}

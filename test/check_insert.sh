@@ -13,7 +13,7 @@ import html, re, os, zipfile
 s = open('/tmp/insert.html', encoding='utf-8', errors='replace').read()
 m = re.search(r'data-insert="(.*?)"', s, re.S)
 print('hook:', html.unescape(m.group(1))[:500] if m else 'MISSING')
-for name in ['insert-1-pagebreak.docx', 'insert-2-date.docx']:
+for name in ['insert-1-pagebreak.docx', 'insert-2-date.docx', 'insert-3-rule.docx']:
     path = os.path.join('test/out', name)
     if not os.path.exists(path):
         print(name, '-> not saved')
