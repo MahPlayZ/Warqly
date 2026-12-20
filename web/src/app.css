@@ -116,6 +116,35 @@ body,
   margin-inline-start: auto;
 }
 
+/* Reading mode: the tools are gone, the page has the window. */
+.qalam-reading .qalam-actions,
+.qalam-reading .docx-toolbar,
+.qalam-reading .docx-ruler-frame,
+.qalam-reading .qalam-status {
+  display: none;
+}
+
+.qalam-reading-exit {
+  position: fixed;
+  /* below the tab strip, which stays so the reader can still change documents */
+  top: 46px;
+  inset-inline-end: 16px;
+  z-index: 60;
+  font: inherit;
+  font-size: 12.5px;
+  padding: 5px 10px;
+  border: 1px solid #cdd2da;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.92);
+  color: #3b4250;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
+}
+
+.qalam-reading-exit:hover {
+  background: #fff;
+}
+
 .qalam-insert {
   position: relative;
   display: inline-flex;

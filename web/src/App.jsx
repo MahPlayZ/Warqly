@@ -1020,6 +1020,85 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [getEditor]);
 
+  /* Test hook: reading mode hides the tools, and the place the reader stopped comes back. */
+  useEffect(() => {
+    if (!location.search.includes('autotest=reading')) return undefined;
+    const timer = setTimeout(async () => {
+      try {
+        const shown = (selector) => {
+          const el = document.querySelector(selector);
+          if (!el) return 'missing';
+          return getComputedStyle(el).display;
+        };
+        const scroller = () => {
+          const pane = document.querySelector('.qalam-tab-pane:not([hidden])');
+          if (!pane) return null;
+          return (
+            Array.from(pane.querySelectorAll('*')).find((el) => {
+              if (el.clientWidth < 100) return false;
+              const overflow = getComputedStyle(el).overflowX;
+              return overflow === 'auto' || overflow === 'scroll';
+            }) || null
+          );
+        };
+        const before = {
+          actions: shown('.qalam-actions'),
+          toolbar: shown('.docx-toolbar'),
+          status: shown('.qalam-status'),
+        };
+        const enter = document.querySelector('.qalam-actions button[title]');
+        const readButton = Array.from(document.querySelectorAll('.qalam-actions button')).find(
+          (b) => (b.textContent || '').trim() === t('app.reading')
+        );
+        if (!readButton) throw new Error('no reading button');
+        readButton.click();
+        await new Promise((r) => setTimeout(r, 900));
+        const during = {
+          actions: shown('.qalam-actions'),
+          toolbar: shown('.docx-toolbar'),
+          status: shown('.qalam-status'),
+          exit: shown('.qalam-reading-exit'),
+        };
+        const box = scroller();
+        if (box) box.scrollTop = 4200;
+        await new Promise((r) => setTimeout(r, 900));
+        const stopped = box ? Math.round(box.scrollTop) : null;
+        const exitButton = document.querySelector('.qalam-reading-exit');
+        if (exitButton) exitButton.click();
+        await new Promise((r) => setTimeout(r, 500));
+        const after = {
+          actions: shown('.qalam-actions'),
+          toolbar: shown('.docx-toolbar'),
+          scrollTop: box ? Math.round(box.scrollTop) : null,
+        };
+        const readAgain = Array.from(document.querySelectorAll('.qalam-actions button')).find(
+          (b) => (b.textContent || '').trim() === t('app.reading')
+        );
+        if (readAgain) readAgain.click();
+        await new Promise((r) => setTimeout(r, 1200));
+        const restored = scroller() ? Math.round(scroller().scrollTop) : null;
+        document.body.dataset.reading = JSON.stringify({
+          before,
+          during,
+          stopped,
+          after,
+          restored,
+          stored: (() => {
+            try {
+              return localStorage.getItem('warqly.reading');
+            } catch (err) {
+              return null;
+            }
+          })(),
+          dirty: window.__qalamTest ? window.__qalamTest.state().tabs.map((tab) => tab.dirty) : null,
+        });
+      } catch (err) {
+        document.body.dataset.reading = `error: ${String(err)}`;
+      }
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [getEditor, t]);
+
   const refreshStats = useCallback(() => {
     setStats(countStats(getEditor()));
   }, [getEditor]);
@@ -1087,6 +1166,93 @@ export default function App() {
     }
     setNotice({ text: t('toc.inserted') });
   }, [activeId, getEditor, markDirty, setNotice, t]);
+
+  /* Reading mode: the tools go away, and the place the reader stopped is kept per document.
+     The position is a scroll offset in the page column, which is what "where I stopped" means
+     to a reader; it is saved while reading and put back when the mode opens again. */
+  const [reading, setReading] = useState(() => {
+    try {
+      return localStorage.getItem('warqly.reading') === '1';
+    } catch (err) {
+      return false;
+    }
+  });
+  const readingKey = (tab) => `warqly.reading.pos.${(tab && (tab.path || tab.name)) || 'untitled'}`;
+  const pageScroller = () => {
+    const pane = document.querySelector('.qalam-tab-pane:not([hidden])');
+    if (!pane) return null;
+    return (
+      Array.from(pane.querySelectorAll('*')).find((el) => {
+        if (el.clientWidth < 100) return false;
+        const overflow = getComputedStyle(el).overflowX;
+        return overflow === 'auto' || overflow === 'scroll';
+      }) || null
+    );
+  };
+  const rememberReadingPlace = useCallback(() => {
+    const scroller = pageScroller();
+    const tab = tabsRef.current.find((item) => item.id === activeIdRef.current);
+    if (!scroller || !tab) return;
+    try {
+      localStorage.setItem(readingKey(tab), String(Math.round(scroller.scrollTop)));
+    } catch (err) {
+      /* storage off: reading still works, it just forgets */
+    }
+  }, []);
+  const restoreReadingPlace = useCallback(() => {
+    const scroller = pageScroller();
+    const tab = tabsRef.current.find((item) => item.id === activeIdRef.current);
+    if (!scroller || !tab) return;
+    let saved = 0;
+    try {
+      saved = Number(localStorage.getItem(readingKey(tab)) || 0);
+    } catch (err) {
+      saved = 0;
+    }
+    if (saved > 0 && Math.abs(scroller.scrollTop - saved) > 4) scroller.scrollTop = saved;
+  }, []);
+  const toggleReading = useCallback(
+    (next) => {
+      const value = typeof next === 'boolean' ? next : !reading;
+      if (value) {
+        setReading(true);
+        try {
+          localStorage.setItem('warqly.reading', '1');
+        } catch (err) {
+          /* ignore */
+        }
+      } else {
+        rememberReadingPlace();
+        setReading(false);
+        try {
+          localStorage.setItem('warqly.reading', '0');
+        } catch (err) {
+          /* ignore */
+        }
+      }
+    },
+    [reading, rememberReadingPlace]
+  );
+
+  /* While reading: follow the scroll and keep the place, and put it back once the tools are
+     gone and the page has been laid out again. */
+  useEffect(() => {
+    if (!reading) return undefined;
+    const timers = [setTimeout(restoreReadingPlace, 250), setTimeout(restoreReadingPlace, 700)];
+    let saveTimer = null;
+    const onScroll = () => {
+      if (saveTimer) clearTimeout(saveTimer);
+      saveTimer = setTimeout(rememberReadingPlace, 400);
+    };
+    const scroller = pageScroller();
+    if (scroller) scroller.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      timers.forEach((id) => clearTimeout(id));
+      if (saveTimer) clearTimeout(saveTimer);
+      if (scroller) scroller.removeEventListener('scroll', onScroll);
+      rememberReadingPlace();
+    };
+  }, [reading, activeId, rememberReadingPlace, restoreReadingPlace]);
 
   /* Insert: a page break, today's date, or a horizontal rule, at the caret.
      The date is written as TEXT, not as a DATE field: a field would show a different day every
@@ -2809,7 +2975,17 @@ export default function App() {
   }, [title]);
 
   return (
-    <div className="qalam-app">
+    <div className={`qalam-app${reading ? ' qalam-reading' : ''}`} >
+      {reading && (
+        <button
+          type="button"
+          className="qalam-reading-exit"
+          onClick={() => toggleReading(false)}
+          title={t('reading.exit')}
+        >
+          {t('reading.exit')} ✕
+        </button>
+      )}
       <div className="qalam-tabbar" dir={dir}>
         {tabs.map((tab) => (
           <div
@@ -3044,6 +3220,13 @@ export default function App() {
                       </span>
                     )}
                   </span>
+                  <button
+                    type="button"
+                    onClick={() => toggleReading(true)}
+                    title={t('action.readingTitle')}
+                  >
+                    {t('app.reading')}
+                  </button>
                   <button type="button" onClick={() => setTemplatesOpen(true)} title={t('action.templatesTitle')}>
                     {t('app.templates')}
                   </button>
