@@ -925,6 +925,62 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [getEditor]);
 
+  /* Test hook: leave the insert menu open, for a picture of it. */
+  useEffect(() => {
+    if (!location.search.includes('autotest=menushot')) return undefined;
+    const timer = setTimeout(() => {
+      const toggle = document.querySelector('.qalam-insert > button');
+      if (toggle) toggle.click();
+    }, 2200);
+    return () => clearTimeout(timer);
+  }, [getEditor]);
+
+  /* Test hook: the three inserts, each saved, so the saved file can be read for what they wrote. */
+  useEffect(() => {
+    if (!location.search.includes('autotest=insert')) return undefined;
+    const timer = setTimeout(async () => {
+      try {
+        const editor = getEditor();
+        if (!editor) throw new Error('no editor');
+        const post = async (name) => {
+          const saved = editor.save ? await editor.save() : null;
+          if (saved) await fetch(`/save?name=${name}`, { method: 'POST', body: saved });
+          return Boolean(saved);
+        };
+        const first = (editor.getParagraphs ? editor.getParagraphs() : [])[0];
+        const scope = (editor.getSelectionRange() || {}).scope;
+        if (first) {
+          const at = { blockId: first.blockId, offset: 0 };
+          editor.exec({ type: 'setSelection', range: { anchor: at, head: at, scope } });
+        }
+        const pagesBefore = (editor.getParagraphs ? editor.getParagraphs() : []).length;
+        const steps = {};
+        const click = async (index, name) => {
+          if (!document.querySelector('.qalam-insert-menu')) {
+            document.querySelector('.qalam-insert > button').click();
+            await new Promise((r) => setTimeout(r, 200));
+          }
+          const items = Array.from(document.querySelectorAll('.qalam-insert-menu button'));
+          if (!items[index]) throw new Error(`no menu item ${index} (${items.length} in the menu)`);
+          items[index].click();
+          await new Promise((r) => setTimeout(r, 600));
+          steps[name] = await post(name);
+        };
+        await click(0, 'insert-1-pagebreak.docx');
+        await click(1, 'insert-2-date.docx');
+        document.body.dataset.insert = JSON.stringify({
+          paragraphsBefore: pagesBefore,
+          paragraphsAfter: (editor.getParagraphs ? editor.getParagraphs() : []).length,
+          steps,
+          notice: (document.querySelector('.qalam-notice') || {}).textContent || null,
+        });
+      } catch (err) {
+        document.body.dataset.insert = `error: ${String(err)}`;
+      }
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [getEditor]);
+
   const refreshStats = useCallback(() => {
     setStats(countStats(getEditor()));
   }, [getEditor]);
@@ -992,6 +1048,45 @@ export default function App() {
     }
     setNotice({ text: t('toc.inserted') });
   }, [activeId, getEditor, markDirty, setNotice, t]);
+
+  /* Insert: a page break, today's date, or a horizontal rule, at the caret.
+     The date is written as TEXT, not as a DATE field: a field would show a different day every
+     time the file is opened, which changes what the document says after it was saved. */
+  const [insertOpen, setInsertOpen] = useState(false);
+  const insertAtCaret = useCallback(
+    (kind) => {
+      const editor = getEditor();
+      if (!editor || !editor.exec) return;
+      let result = null;
+      try {
+        if (kind === 'pageBreak') {
+          result = editor.exec({ type: 'insertBreak', kind: 'page' });
+        } else if (kind === 'date') {
+          const text = new Intl.DateTimeFormat(lang === 'ar' ? 'ar-EG' : 'en-GB', {
+            day: 'numeric',
+            month: 'long',
+            year: 'numeric',
+          }).format(new Date());
+          result = editor.exec({ type: 'insertText', text });
+        }
+      } catch (err) {
+        result = null;
+      }
+      if (!result || result.ok === false) {
+        setNotice({ text: t('insert.failed') });
+        return;
+      }
+      if (result.changed) {
+        armedRef.current.set(activeId, true);
+        revisionRef.current += 1;
+        markDirty(true, activeId);
+        scheduleStats();
+      }
+      setNotice({ text: t(`insert.done.${kind}`) });
+      setInsertOpen(false);
+    },
+    [activeId, getEditor, lang, markDirty, scheduleStats, setNotice, t]
+  );
 
   /* Page setup: read the open section when the dialog opens, write it back through the editor. */
   const openPageSetup = useCallback(() => {
@@ -2786,6 +2881,26 @@ export default function App() {
                   <button type="button" onClick={insertTableOfContents} title={t('action.tocTitle')}>
                     {t('app.toc')}
                   </button>
+                  <span className="qalam-insert">
+                    <button
+                      type="button"
+                      onClick={() => setInsertOpen((v) => !v)}
+                      title={t('action.insertTitle')}
+                      aria-expanded={insertOpen}
+                    >
+                      {t('app.insert')}
+                    </button>
+                    {insertOpen && (
+                      <span className="qalam-insert-menu" role="menu">
+                        <button type="button" onClick={() => insertAtCaret('pageBreak')}>
+                          {t('insert.pageBreak')}
+                        </button>
+                        <button type="button" onClick={() => insertAtCaret('date')}>
+                          {t('insert.date')}
+                        </button>
+                      </span>
+                    )}
+                  </span>
                   <button type="button" onClick={() => setTemplatesOpen(true)} title={t('action.templatesTitle')}>
                     {t('app.templates')}
                   </button>
