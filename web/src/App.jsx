@@ -601,6 +601,74 @@ export default function App() {
     [applyZoom]
   );
 
+  /* Page width has to follow the room the page actually has: a window that shrinks, or the
+     navigation pane opening, changes that room while the program runs. The engine computes its
+     fit once and does not recompute it from a container resize, so the scale is worked out here
+     and handed to it as a fixed zoom. The authored page width is recovered from the scale the
+     engine is using now, so this needs no page-size knowledge of its own. */
+  const hostRef = useRef(null);
+  const fitToWidth = useCallback((editor) => {
+    if (!editor || !editor.getZoom || !editor.setZoom) return;
+    const pane = document.querySelector('.qalam-tab-pane:not([hidden])');
+    const page = pane ? pane.querySelector('.docx-page') : null;
+    const scroller = pane
+      ? Array.from(pane.querySelectorAll('*')).find((el) => {
+          if (el.clientWidth < 100) return false;
+          const overflow = getComputedStyle(el).overflowX;
+          return overflow === 'auto' || overflow === 'scroll';
+        })
+      : null;
+    if (!page || !scroller) return;
+    const scale = editor.getZoom();
+    if (!scale) return;
+    const authored = page.getBoundingClientRect().width / scale;
+    if (!authored) return;
+    /* The page sits inside the scroller with a fixed gutter on each side; 52px is what the
+       engine leaves at every width measured (900, 1280, 1600). */
+    const room = Math.max(120, scroller.clientWidth - 52);
+    const wanted = Math.min(2, Math.max(0.25, room / authored));
+    if (Math.abs(wanted - scale) > 0.005) {
+      try {
+        editor.setZoom(wanted);
+      } catch (err) {
+        /* an editor that is not ready keeps its own scale */
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    let timer = null;
+    const refit = () => {
+      if (zoomRef.current.mode !== 'fit') return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        editorsRef.current.forEach((editor) => fitToWidth(editor));
+      }, 140);
+    };
+    window.addEventListener('resize', refit);
+    const host = hostRef.current;
+    let observer = null;
+    if (host && typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(refit);
+      observer.observe(host);
+    }
+    return () => {
+      window.removeEventListener('resize', refit);
+      if (observer) observer.disconnect();
+      if (timer) clearTimeout(timer);
+    };
+  }, [fitToWidth]);
+
+  /* Opening or closing the navigation pane changes the room beside the page with no window
+     resize to hear about, so the same fit is asked for again once the pane has been drawn. */
+  useEffect(() => {
+    if (zoomRef.current.mode !== 'fit') return undefined;
+    const timer = setTimeout(() => {
+      editorsRef.current.forEach((editor) => fitToWidth(editor));
+    }, 220);
+    return () => clearTimeout(timer);
+  }, [outlineOpen, fitToWidth]);
+
   /* Test hook: one query across every open document, then jump to a hit in the other one. */
   useEffect(() => {
     if (!location.search.includes('autotest=findall')) return undefined;
@@ -775,6 +843,87 @@ export default function App() {
     }, 2200);
     return () => clearTimeout(timer);
   }, [getEditor, t]);
+
+  /* Geometry of the page in the pane, for the width tests. */
+  const zoomGeom = () => {
+    const pane = document.querySelector('.qalam-tab-pane:not([hidden])');
+    const page = pane ? pane.querySelector('.docx-page') : null;
+    const scroller = pane
+      ? Array.from(pane.querySelectorAll('*')).find((el) => {
+          if (el.clientWidth < 100) return false;
+          const overflow = getComputedStyle(el).overflowX;
+          return overflow === 'auto' || overflow === 'scroll';
+        }) || Array.from(pane.querySelectorAll('*')).find((el) => el.scrollHeight > el.clientHeight + 40)
+      : null;
+    const pageBox = page ? page.getBoundingClientRect() : null;
+    const scrollBox = scroller ? scroller.getBoundingClientRect() : null;
+    let mode = null;
+    try {
+      const editor = getEditor();
+      const raw = editor && editor.getZoomMode ? editor.getZoomMode() : null;
+      mode = raw ? (raw.type === 'fit' ? `fit:${raw.fit}` : raw.type) : null;
+    } catch (err) {
+      mode = `error: ${String(err)}`;
+    }
+    return {
+      windowWidth: window.innerWidth,
+      paneWidth: pane ? Math.round(pane.getBoundingClientRect().width) : null,
+      scrollerWidth: scroller ? scroller.clientWidth : null,
+      pageWidth: pageBox ? Math.round(pageBox.width) : null,
+      pageLeft: pageBox ? Math.round(pageBox.left) : null,
+      pageRight: pageBox ? Math.round(pageBox.right) : null,
+      fits: pageBox && scrollBox ? pageBox.left >= scrollBox.left - 1 && pageBox.right <= scrollBox.right + 1 : null,
+      mode,
+      zoomValue: (() => {
+        try {
+          const editor = getEditor();
+          return editor && editor.getZoom ? editor.getZoom() : null;
+        } catch (err) {
+          return null;
+        }
+      })(),
+    };
+  };
+
+  useEffect(() => {
+    if (!location.search.includes('autotest=zoomgeom')) return undefined;
+    const timer = setTimeout(() => {
+      document.body.dataset.zoomgeom = JSON.stringify(zoomGeom());
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [getEditor]);
+
+  useEffect(() => {
+    if (!location.search.includes('autotest=zoomfit')) return undefined;
+    const timer = setTimeout(async () => {
+      try {
+        const before = zoomGeom();
+        const app = document.querySelector('.qalam-app');
+        app.style.width = '900px';
+        window.dispatchEvent(new Event('resize'));
+        await new Promise((r) => setTimeout(r, 800));
+        const narrow = zoomGeom();
+        const narrowAfterEvent = narrow;
+        app.style.width = '1600px';
+        window.dispatchEvent(new Event('resize'));
+        await new Promise((r) => setTimeout(r, 800));
+        const wide = zoomGeom();
+        const editor = getEditor();
+        const methods = editor ? Object.keys(editor).filter((key) => /zoom/i.test(key)) : null;
+        document.body.dataset.zoomfit = JSON.stringify({
+          before,
+          narrow,
+          narrowAfterEvent,
+          wide,
+          resizes: document.body.dataset.zoomresizes || '0',
+          methods,
+        });
+      } catch (err) {
+        document.body.dataset.zoomfit = `error: ${String(err)}`;
+      }
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [getEditor]);
 
   const refreshStats = useCallback(() => {
     setStats(countStats(getEditor()));
@@ -2522,7 +2671,7 @@ export default function App() {
         />
       )}
 
-      <div className="qalam-editor-host">
+      <div className="qalam-editor-host" ref={hostRef}>
         {outlineOpen && (
           <aside className="qalam-outline" dir={dir}>
             <div className="qalam-outline-head">

@@ -16,12 +16,14 @@ body,
 .qalam-editor-host {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   display: flex;
 }
 
 .qalam-editor-host > * {
   flex: 1;
   min-height: 0;
+  min-width: 0;
 }
 
 .qalam-actions {
@@ -423,6 +425,11 @@ body,
 .qalam-tab-pane {
   flex: 1;
   min-height: 0;
+  /* A flex item keeps min-width: auto, which is its content's width: the editor inside stayed
+     about 1430px wide however narrow the window got, and the page-width fit measured that
+     surface instead of the window. Zero lets the pane follow the window; the editor's own
+     scroller handles the rest. */
+  min-width: 0;
   display: flex;
 }
 
@@ -433,6 +440,7 @@ body,
 .qalam-tab-pane > * {
   flex: 1;
   min-height: 0;
+  min-width: 0;
 }
 
 .qalam-templates {
